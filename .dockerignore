@@ -1,0 +1,24 @@
+# Git
+.git
+.gitignore
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Secrets / local env
+.env
+
+# Docs & editor
+.vscode/
+.idea/
+.DS_Store
+*.md
