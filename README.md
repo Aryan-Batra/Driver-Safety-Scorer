@@ -1,8 +1,10 @@
-# Vehicle Telemetry Safety Scoring Consumer
+# Driver Safety Scorer
 
 A stateless Kafka streaming service that consumes raw vehicle telemetry events,
 applies real-time safety deductions, classifies risk, and republishes scored
 events plus alerts.
+
+> **Repo:** https://github.com/Aryan-Batra/Driver-Safety-Scorer
 
 ## Flow
 
@@ -79,21 +81,21 @@ export SCORED_TOPIC=vehicle-telemetry-scored
 export ALERTS_TOPIC=vehicle-telemetry-alerts
 export DEAD_LETTER_TOPIC=vehicle-telemetry-dlq
 export CONSUMER_GROUP_ID=vehicle-safety-scoring
-python -u app.py
+python -u driver_safety_scorer.py
 ```
 
 ## Run with Docker
 
 ```bash
-docker build -t vehicle-safety-scoring .
-docker run --rm --env-file .env vehicle-safety-scoring
+docker build -t driver-safety-scorer .
+docker run --rm --env-file .env driver-safety-scorer
 ```
 
 ## Tests
 
 ```bash
 pip install pytest
-pytest test_app.py -v
+pytest test_driver_safety_scorer.py -v
 ```
 
 ## Graceful shutdown

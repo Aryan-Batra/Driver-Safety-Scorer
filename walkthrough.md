@@ -11,10 +11,10 @@ suitable for Kubernetes (graceful shutdown, env-only config, no local state).
 
 | File | Purpose |
 |---|---|
-| `app.py` | Main service: config, scoring logic, Kafka consumer/producer loop. |
-| `test_app.py` | pytest suite (Kafka I/O mocked). |
+| `driver_safety_scorer.py` | Main service: config, scoring logic, Kafka consumer/producer loop. |
+| `test_driver_safety_scorer.py` | pytest suite (Kafka I/O mocked). |
 | `requirements.txt` | Pins `confluent-kafka`. |
-| `Dockerfile` | `python:3.11-slim`, non-root user, `python -u app.py`. |
+| `Dockerfile` | `python:3.11-slim`, non-root user, `python -u driver_safety_scorer.py`. |
 | `env_variables.json` | Platform env-var schema. |
 | `.env.example` | Local `.env` template. |
 | `README.md` | Usage, rules, payloads, run commands. |
@@ -74,7 +74,7 @@ INPUT_TOPIC ──► score_event() ──► SCORED_TOPIC      (every event)
                              └──► DEAD_LETTER_TOPIC (malformed / publish failures)
 ```
 
-## Scoring logic (`app.py`)
+## Scoring logic (`driver_safety_scorer.py`)
 
 - `safety_score` starts at **100**; deductions stack and are floored at 0.
 - Violation tags & deductions:
@@ -132,7 +132,7 @@ See `env_variables.json` / `.env.example`.
 # Local
 pip install -r requirements.txt
 cp .env.example .env      # fill in broker + credentials
-python -u app.py
+python -u driver_safety_scorer.py
 
 # Docker
 docker build -t vehicle-safety-scoring .
@@ -140,12 +140,12 @@ docker run --rm --env-file .env vehicle-safety-scoring
 
 # Tests
 pip install pytest
-pytest test_app.py -v
+pytest test_driver_safety_scorer.py -v
 ```
 
 ## Tests
 
-`test_app.py` covers:
+`test_driver_safety_scorer.py` covers:
 - Risk-level boundaries (`classify_risk`).
 - Clean event → score 100 / LOW.
 - Each violation tag (explicit fields and tick-delta derivation).

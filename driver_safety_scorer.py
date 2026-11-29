@@ -1,6 +1,6 @@
 """
-Vehicle Telemetry Safety Scoring Consumer
-==========================================
+Driver Safety Scorer
+====================
 
 A stateless streaming service that consumes raw vehicle telemetry events from
 Kafka, applies real-time safety deductions, classifies risk, and republishes

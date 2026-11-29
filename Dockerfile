@@ -9,10 +9,10 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py ./
+COPY driver_safety_scorer.py ./
 
 # Run as a non-root user.
 RUN useradd --create-home --uid 10001 appuser
 USER appuser
 
-CMD ["python", "-u", "app.py"]
+CMD ["python", "-u", "driver_safety_scorer.py"]

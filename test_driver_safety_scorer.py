@@ -1,5 +1,5 @@
 """
-Unit tests for the Vehicle Telemetry Safety Scoring Consumer (app.py).
+Unit tests for the Driver Safety Scorer (driver_safety_scorer.py).
 
 All Kafka I/O is mocked — these tests exercise the pure scoring logic and the
 service's message-handling paths without a broker.
@@ -10,8 +10,8 @@ from unittest import mock
 
 import pytest
 
-import app
-from app import (
+import driver_safety_scorer as app
+from driver_safety_scorer import (
     Config,
     VehicleState,
     build_alert,
@@ -230,14 +230,14 @@ class TestConfig:
 class TestServiceHandling:
     @pytest.fixture
     def service(self, cfg):
-        with mock.patch("app.Consumer"), mock.patch("app.Producer"):
+        with mock.patch("driver_safety_scorer.Consumer"), mock.patch("driver_safety_scorer.Producer"):
             svc = app.SafetyScoringService(cfg)
         return svc
 
     def test_valid_message_publishes_scored_and_commits(self, service):
         service.producer = mock.MagicMock()
         msg = _make_msg({"vehicle_id": "v-1", "speed": 60, "rpm": 2000})
-        with mock.patch("app.publish_with_retry", return_value=True) as pub:
+        with mock.patch("driver_safety_scorer.publish_with_retry", return_value=True) as pub:
             service._handle_message(msg)
         # only scored topic (no violations)
         assert pub.call_count == 1
@@ -247,7 +247,7 @@ class TestServiceHandling:
     def test_violation_message_publishes_alert(self, service):
         service.producer = mock.MagicMock()
         msg = _make_msg({"vehicle_id": "v-1", "speed": 120, "rpm": 6000})
-        with mock.patch("app.publish_with_retry", return_value=True) as pub:
+        with mock.patch("driver_safety_scorer.publish_with_retry", return_value=True) as pub:
             service._handle_message(msg)
         topics = [c.args[1] for c in pub.call_args_list]
         assert "scored" in topics
@@ -259,7 +259,7 @@ class TestServiceHandling:
         msg.value.return_value = b"{not json"
         msg.partition.return_value = 0
         msg.offset.return_value = 1
-        with mock.patch("app.publish_with_retry", return_value=True) as pub:
+        with mock.patch("driver_safety_scorer.publish_with_retry", return_value=True) as pub:
             service._handle_message(msg)
         assert pub.call_args_list[0].args[1] == "dlq"
         service.consumer.commit.assert_called_once()
@@ -271,7 +271,7 @@ class TestServiceHandling:
         def _fail(*_a, **_k):
             raise RuntimeError("boom")
 
-        with mock.patch("app.publish_with_retry", side_effect=_fail):
+        with mock.patch("driver_safety_scorer.publish_with_retry", side_effect=_fail):
             with mock.patch.object(service, "_route_to_dlt") as dlt:
                 service._handle_message(msg)
         dlt.assert_called_once()
@@ -283,7 +283,7 @@ class TestServiceHandling:
         msg.value.return_value = None
         msg.partition.return_value = 0
         msg.offset.return_value = 2
-        with mock.patch("app.publish_with_retry") as pub:
+        with mock.patch("driver_safety_scorer.publish_with_retry") as pub:
             service._handle_message(msg)
         pub.assert_not_called()
         service.consumer.commit.assert_called_once()
@@ -310,6 +310,6 @@ class TestPublishWithRetry:
             callback(RuntimeError("nope"), mock.MagicMock(topic=lambda: topic))
 
         producer.produce.side_effect = _produce
-        with mock.patch("app.time.sleep"):
+        with mock.patch("driver_safety_scorer.time.sleep"):
             with pytest.raises(RuntimeError):
                 app.publish_with_retry(producer, "t", "k", {"a": 1}, retries=1, backoff_ms=1)
