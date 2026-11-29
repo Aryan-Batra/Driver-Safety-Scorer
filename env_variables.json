@@ -1,0 +1,105 @@
+[
+    {
+        "env_name": "KAFKA_BROKER_URL",
+        "variable_type": "String",
+        "mandatory": true,
+        "default_value": "localhost:9092",
+        "about_variable": "Kafka broker address"
+    },
+    {
+        "env_name": "INPUT_TOPIC",
+        "variable_type": "String",
+        "mandatory": true,
+        "default_value": "vehicle-telemetry",
+        "about_variable": "Raw telemetry input topic"
+    },
+    {
+        "env_name": "SCORED_TOPIC",
+        "variable_type": "String",
+        "mandatory": true,
+        "default_value": "vehicle-telemetry-scored",
+        "about_variable": "Scored events output topic"
+    },
+    {
+        "env_name": "ALERTS_TOPIC",
+        "variable_type": "String",
+        "mandatory": true,
+        "default_value": "vehicle-telemetry-alerts",
+        "about_variable": "Safety alerts output topic"
+    },
+    {
+        "env_name": "DEAD_LETTER_TOPIC",
+        "variable_type": "String",
+        "mandatory": true,
+        "default_value": "vehicle-telemetry-dlq",
+        "about_variable": "Dead letter topic for failures"
+    },
+    {
+        "env_name": "CONSUMER_GROUP_ID",
+        "variable_type": "String",
+        "mandatory": true,
+        "default_value": "vehicle-safety-scoring",
+        "about_variable": "Kafka consumer group id"
+    },
+    {
+        "env_name": "KAFKA_SECURITY_PROTOCOL",
+        "variable_type": "String",
+        "mandatory": false,
+        "default_value": "SASL_PLAINTEXT",
+        "about_variable": "Kafka security protocol"
+    },
+    {
+        "env_name": "KAFKA_SASL_MECHANISM",
+        "variable_type": "String",
+        "mandatory": false,
+        "default_value": "SCRAM-SHA-512",
+        "about_variable": "Kafka SASL mechanism"
+    },
+    {
+        "env_name": "KAFKA_SASL_USERNAME",
+        "variable_type": "String",
+        "mandatory": false,
+        "about_variable": "Kafka SASL username"
+    },
+    {
+        "env_name": "KAFKA_SASL_PASSWORD",
+        "variable_type": "Password",
+        "mandatory": false,
+        "about_variable": "Kafka SASL password"
+    },
+    {
+        "env_name": "AUTO_OFFSET_RESET",
+        "variable_type": "String",
+        "mandatory": false,
+        "default_value": "earliest",
+        "about_variable": "Offset reset when no commit"
+    },
+    {
+        "env_name": "PRODUCER_RETRIES",
+        "variable_type": "Integer",
+        "mandatory": false,
+        "default_value": 5,
+        "about_variable": "Producer publish retries"
+    },
+    {
+        "env_name": "PRODUCER_RETRY_BACKOFF_MS",
+        "variable_type": "Integer",
+        "mandatory": false,
+        "default_value": 500,
+        "about_variable": "Retry backoff base in ms"
+    },
+    {
+        "env_name": "SESSION_TIMEOUT_MS",
+        "variable_type": "Integer",
+        "mandatory": false,
+        "default_value": 45000,
+        "about_variable": "Consumer session timeout ms"
+    },
+    {
+        "env_name": "LOG_LEVEL",
+        "variable_type": "String",
+        "mandatory": false,
+        "default_value": "INFO",
+        "about_variable": "Logging level"
+    }
+]
