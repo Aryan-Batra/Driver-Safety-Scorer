@@ -327,6 +327,8 @@ def _common_kafka_conf(cfg: Config) -> Dict[str, Any]:
         conf["sasl.username"] = cfg.sasl_username
     if cfg.sasl_password:
         conf["sasl.password"] = cfg.sasl_password
+    if "SSL" in cfg.security_protocol.upper():
+        conf["enable.ssl.certificate.verification"] = False
     return conf
 
 
