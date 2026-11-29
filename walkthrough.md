@@ -19,6 +19,52 @@ suitable for Kubernetes (graceful shutdown, env-only config, no local state).
 | `.env.example` | Local `.env` template. |
 | `README.md` | Usage, rules, payloads, run commands. |
 | `.gitignore` | Python standard ignores. |
+| `.dockerignore` | Excludes git/caches/venv/docs from the image build context. |
+
+## Git repository & container image
+
+The project is now a local git repo on branch `main` with two commits
+(`Initial commit` + `Add .dockerignore`).
+
+### Build the container image
+
+No container runtime is installed on this machine, so run this wherever
+Docker is available:
+
+```bash
+docker build -t vehicle-telemetry-safety-scorer:latest .
+```
+
+Run it (Kafka must be reachable from the container):
+
+```bash
+docker run --rm \
+  -e KAFKA_BROKER_URL=host.docker.internal:9092 \
+  -e INPUT_TOPIC=vehicle-telemetry \
+  -e SCORED_TOPIC=vehicle-telemetry-scored \
+  -e ALERTS_TOPIC=vehicle-telemetry-alerts \
+  -e DEAD_LETTER_TOPIC=vehicle-telemetry-dlq \
+  vehicle-telemetry-safety-scorer:latest
+```
+
+### Create the public GitHub repo and push
+
+Authentication must be done by you — no credentials are handled by the agent.
+
+**Option A — GitHub CLI** (`gh auth login` first):
+
+```bash
+cd /home/condense/workspace
+gh repo create vehicle-telemetry-safety-scorer --public --source=. --remote=origin --push
+```
+
+**Option B — plain git** (create the empty public repo in the GitHub UI first):
+
+```bash
+cd /home/condense/workspace
+git remote add origin https://github.com/<your-user>/vehicle-telemetry-safety-scorer.git
+git push -u origin main
+```
 
 ## Processing flow
 
