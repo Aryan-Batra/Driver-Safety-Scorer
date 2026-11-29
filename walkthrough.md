@@ -66,6 +66,35 @@ git remote add origin https://github.com/<your-user>/vehicle-telemetry-safety-sc
 git push -u origin main
 ```
 
+### Automated image build & publish (GHCR)
+
+`.github/workflows/docker-publish.yml` builds the image on every pull request
+and publishes it to the GitHub Container Registry on `main` and on `v*.*.*`
+tags — no local Docker required.
+
+| Trigger | Behaviour |
+|---|---|
+| Pull request → `main` | Build only (no push). Proves the Dockerfile still builds. |
+| Push → `main` | Build + push `latest`, `main`, and `sha-<short>` tags. |
+| Push tag `v*.*.*` | Build + push `1.2.3`, `1.2`, and `latest` tags. |
+| Manual dispatch | Same as a `main` push. |
+
+Images are published to `ghcr.io/<owner>/driver-safety-scorer`.
+
+Authentication uses the automatically provided `GITHUB_TOKEN` (the workflow
+declares `packages: write`), so no repository secrets need to be configured.
+The build also emits provenance attestation and an SBOM.
+
+Pull the published image:
+
+```bash
+docker pull ghcr.io/<owner>/driver-safety-scorer:latest
+```
+
+By default the package is private. To make it public: GitHub → your profile →
+**Packages** → `driver-safety-scorer` → **Package settings** → *Change
+visibility*.
+
 ## Processing flow
 
 ```
