@@ -25,3 +25,6 @@ htmlcov/
 .vscode/
 .idea/
 .DS_Store
+
+# Nested clone of this repo (not part of the project)
+Driver-Safety-Scorer/
