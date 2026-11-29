@@ -33,6 +33,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
@@ -80,6 +81,10 @@ class Config:
     max_tracked_vehicles: int = 10000
     state_ttl_seconds: int = 900
     max_delta_window_ms: int = 5000
+    health_server_port: int = 8080
+    health_stall_threshold_seconds: int = 60
+    max_poll_interval_ms: int = 300000
+    heartbeat_interval_ms: int = 3000
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -106,7 +111,37 @@ class Config:
             max_tracked_vehicles=int(os.getenv("MAX_TRACKED_VEHICLES", "10000")),
             state_ttl_seconds=int(os.getenv("STATE_TTL_SECONDS", "900")),
             max_delta_window_ms=int(os.getenv("MAX_DELTA_WINDOW_MS", "5000")),
+            health_server_port=int(os.getenv("HEALTH_SERVER_PORT", "8080")),
+            health_stall_threshold_seconds=int(os.getenv("HEALTH_STALL_THRESHOLD_SECONDS", "60")),
+            max_poll_interval_ms=int(os.getenv("MAX_POLL_INTERVAL_MS", "300000")),
+            heartbeat_interval_ms=int(os.getenv("HEARTBEAT_INTERVAL_MS", "3000")),
         )
+
+    def warn_on_retry_budget(self) -> Optional[str]:
+        """Warn if the retry budget can exceed the consumer poll interval.
+
+        A retry chain that outlives ``max.poll.interval.ms`` causes the broker
+        to evict the consumer mid-processing, which shows up as a rebalance
+        loop rather than an obvious error. Returns the warning text (or None)
+        so it can be logged and unit-tested.
+        """
+        attempts = self.producer_retries + 1
+        # Worst case: exponential backoff sum + one 10s delivery wait per attempt.
+        backoff_total_s = sum(
+            (self.producer_retry_backoff_ms / 1000.0) * (2 ** i)
+            for i in range(self.producer_retries)
+        )
+        worst_case_s = backoff_total_s + (attempts * 10.0)
+        budget_ms = int(worst_case_s * 1000)
+
+        if budget_ms >= self.max_poll_interval_ms:
+            return (
+                f"Retry budget ({budget_ms}ms) can exceed max.poll.interval.ms "
+                f"({self.max_poll_interval_ms}ms) — the consumer may be evicted "
+                f"mid-processing and enter a rebalance loop. Raise "
+                f"MAX_POLL_INTERVAL_MS or lower PRODUCER_RETRIES."
+            )
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -387,6 +422,83 @@ def publish_with_retry(
 
 
 # ---------------------------------------------------------------------------
+# Health / readiness HTTP server (stdlib only — no extra dependency)
+# ---------------------------------------------------------------------------
+class _HealthHandler(BaseHTTPRequestHandler):
+    """Serves /healthz, /readyz and /metrics.
+
+    The probe state is read from the owning service via ``self.server.service``,
+    so this handler holds no logic of its own.
+    """
+
+    # Suppress the default per-request stderr logging; we use structured logs.
+    def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+        log.debug("health: " + fmt, *args)
+
+    def _write_json(self, status: int, payload: Dict[str, Any]) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802 - stdlib naming
+        service = getattr(self.server, "service", None)
+        path = self.path.split("?", 1)[0]
+
+        if path == "/healthz":
+            healthy, detail = service.check_liveness()
+            self._write_json(200 if healthy else 503, detail)
+        elif path == "/readyz":
+            ready, detail = service.check_readiness()
+            self._write_json(200 if ready else 503, detail)
+        elif path == "/metrics":
+            self._write_json(200, service.metrics_snapshot())
+        else:
+            self._write_json(404, {"error": "not found", "path": path})
+
+
+class HealthServer:
+    """Runs the health HTTP server on a daemon thread.
+
+    Daemon threads cannot block interpreter shutdown, so a stuck probe handler
+    can never prevent the process from exiting on SIGTERM.
+    """
+
+    def __init__(self, service: "SafetyScoringService", port: int, host: str = "0.0.0.0"):
+        self.service = service
+        self.port = port
+        self.host = host
+        self._httpd: Optional[ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self._httpd = ThreadingHTTPServer((self.host, self.port), _HealthHandler)
+        self._httpd.service = self.service  # type: ignore[attr-defined]
+        self._thread = threading.Thread(
+            target=self._httpd.serve_forever,
+            name="health-server",
+            daemon=True,
+        )
+        self._thread.start()
+        log.info("Health server listening on %s:%d", self.host, self.port)
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            try:
+                self._httpd.shutdown()
+                self._httpd.server_close()
+            except Exception as exc:  # noqa: BLE001
+                log.error("Error stopping health server: %s", exc)
+            finally:
+                self._httpd = None
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+
+# ---------------------------------------------------------------------------
 # Service
 # ---------------------------------------------------------------------------
 class SafetyScoringService:
@@ -400,6 +512,22 @@ class SafetyScoringService:
         # preventing unbounded growth on large fleets.
         self._state: "OrderedDict[str, VehicleState]" = OrderedDict()
 
+        # Health/readiness bookkeeping. last_poll_at is refreshed every loop
+        # iteration so liveness can detect a consumer wedged inside poll().
+        self._subscribed = False
+        self._last_poll_at: float = time.time()
+        self._started_at: float = time.time()
+        self._metrics_lock = threading.Lock()
+        self._metrics: Dict[str, int] = {
+            "messages_processed": 0,
+            "messages_skipped_null": 0,
+            "messages_malformed": 0,
+            "dlt_published": 0,
+            "dlt_failed": 0,
+            "publish_failures": 0,
+            "alerts_published": 0,
+        }
+
         self.consumer = Consumer(
             {
                 **_common_kafka_conf(cfg),
@@ -407,9 +535,54 @@ class SafetyScoringService:
                 "auto.offset.reset": cfg.auto_offset_reset,
                 "enable.auto.commit": False,
                 "session.timeout.ms": cfg.session_timeout_ms,
+                "heartbeat.interval.ms": cfg.heartbeat_interval_ms,
+                "max.poll.interval.ms": cfg.max_poll_interval_ms,
             }
         )
         self.producer = Producer(_common_kafka_conf(cfg))
+
+    # -- metrics -----------------------------------------------------------
+    def _incr(self, key: str, amount: int = 1) -> None:
+        with self._metrics_lock:
+            self._metrics[key] = self._metrics.get(key, 0) + amount
+
+    def metrics_snapshot(self) -> Dict[str, Any]:
+        with self._metrics_lock:
+            snapshot = dict(self._metrics)
+        snapshot["tracked_vehicles"] = len(self._state)
+        snapshot["uptime_seconds"] = round(time.time() - self._started_at, 3)
+        return snapshot
+
+    # -- health ------------------------------------------------------------
+    def check_liveness(self) -> Tuple[bool, Dict[str, Any]]:
+        """Liveness: is the poll loop actually running?
+
+        A consumer blocked inside poll() (e.g. a partitioned broker) keeps the
+        process alive but makes no progress. Without this check Kubernetes would
+        never restart such a pod.
+        """
+        stalled_for = time.time() - self._last_poll_at
+        healthy = (
+            not self._shutdown.is_set()
+            and stalled_for <= self.cfg.health_stall_threshold_seconds
+        )
+        detail = {
+            "status": "ok" if healthy else "unhealthy",
+            "stalled_seconds": round(stalled_for, 3),
+            "stall_threshold_seconds": self.cfg.health_stall_threshold_seconds,
+            "shutting_down": self._shutdown.is_set(),
+        }
+        return healthy, detail
+
+    def check_readiness(self) -> Tuple[bool, Dict[str, Any]]:
+        """Readiness: can this instance accept work right now?"""
+        ready = self._subscribed and not self._shutdown.is_set()
+        detail = {
+            "status": "ready" if ready else "not_ready",
+            "subscribed": self._subscribed,
+            "shutting_down": self._shutdown.is_set(),
+        }
+        return ready, detail
 
     # -- lifecycle ---------------------------------------------------------
     def request_shutdown(self, *_args) -> None:
@@ -418,11 +591,23 @@ class SafetyScoringService:
 
     def run(self) -> None:
         self.consumer.subscribe([self.cfg.input_topic])
+        self._subscribed = True
+        self._last_poll_at = time.time()
         log.info("Subscribed to %s (group=%s)", self.cfg.input_topic, self.cfg.consumer_group_id)
+
+        warning = self.cfg.warn_on_retry_budget()
+        if warning:
+            log.warning(warning)
+
+        health = HealthServer(self, self.cfg.health_server_port)
+        health.start()
 
         try:
             while not self._shutdown.is_set():
                 msg = self.consumer.poll(timeout=1.0)
+                # Refresh the heartbeat on every iteration, including empty
+                # polls, so liveness reflects real loop progress.
+                self._last_poll_at = time.time()
                 if msg is None:
                     continue
                 if msg.error():
@@ -432,6 +617,7 @@ class SafetyScoringService:
                     continue
                 self._handle_message(msg)
         finally:
+            health.stop()
             self._shutdown_resources()
 
     def _shutdown_resources(self) -> None:
@@ -483,6 +669,7 @@ class SafetyScoringService:
         raw = msg.value()
         if raw is None:
             log.warning("Skipping null payload on partition %s offset %s", msg.partition(), msg.offset())
+            self._incr("messages_skipped_null")
             self.consumer.commit(message=msg, asynchronous=False)
             return
 
@@ -492,6 +679,7 @@ class SafetyScoringService:
                 raise ValueError("event payload is not a JSON object")
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
             log.error("Malformed message at partition %s offset %s: %s", msg.partition(), msg.offset(), exc)
+            self._incr("messages_malformed")
             if self._route_to_dlt(raw, exc):
                 self.consumer.commit(message=msg, asynchronous=False)
             else:
@@ -522,8 +710,10 @@ class SafetyScoringService:
                     self.producer, self.cfg.alerts_topic, str(key), build_alert(scored),
                     self.cfg.producer_retries, self.cfg.producer_retry_backoff_ms,
                 )
+                self._incr("alerts_published")
         except RuntimeError as exc:
             log.error("Publishing failed for vehicle %s: %s — routing to DLT", key, exc)
+            self._incr("publish_failures")
             if self._route_to_dlt(raw, exc):
                 self.consumer.commit(message=msg, asynchronous=False)
             else:
@@ -540,6 +730,7 @@ class SafetyScoringService:
         )
         self._state.move_to_end(vehicle_id)
         self._evict_state()
+        self._incr("messages_processed")
         self.consumer.commit(message=msg, asynchronous=False)
 
     def _route_to_dlt(self, raw: Optional[bytes], exc: Exception) -> bool:
@@ -560,9 +751,11 @@ class SafetyScoringService:
                 self.producer, self.cfg.dead_letter_topic, None, payload,
                 self.cfg.producer_retries, self.cfg.producer_retry_backoff_ms,
             )
+            self._incr("dlt_published")
             return True
         except RuntimeError as dlt_exc:
             log.error("Failed to route message to DLT: %s", dlt_exc)
+            self._incr("dlt_failed")
             return False
 
 

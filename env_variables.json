@@ -122,5 +122,33 @@
         "mandatory": false,
         "default_value": 5000,
         "about_variable": "Max gap for speed deltas"
+    },
+    {
+        "env_name": "HEALTH_SERVER_PORT",
+        "variable_type": "Integer",
+        "mandatory": false,
+        "default_value": 8080,
+        "about_variable": "Health server listen port"
+    },
+    {
+        "env_name": "HEALTH_STALL_THRESHOLD_SECONDS",
+        "variable_type": "Integer",
+        "mandatory": false,
+        "default_value": 60,
+        "about_variable": "Liveness stall threshold"
+    },
+    {
+        "env_name": "MAX_POLL_INTERVAL_MS",
+        "variable_type": "Integer",
+        "mandatory": false,
+        "default_value": 300000,
+        "about_variable": "Consumer max poll interval"
+    },
+    {
+        "env_name": "HEARTBEAT_INTERVAL_MS",
+        "variable_type": "Integer",
+        "mandatory": false,
+        "default_value": 3000,
+        "about_variable": "Consumer heartbeat interval"
     }
 ]
