@@ -30,9 +30,10 @@ import signal
 import sys
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
@@ -76,6 +77,9 @@ class Config:
     producer_retries: int = 5
     producer_retry_backoff_ms: int = 500
     session_timeout_ms: int = 45000
+    max_tracked_vehicles: int = 10000
+    state_ttl_seconds: int = 900
+    max_delta_window_ms: int = 5000
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -99,6 +103,9 @@ class Config:
             producer_retries=int(os.getenv("PRODUCER_RETRIES", "5")),
             producer_retry_backoff_ms=int(os.getenv("PRODUCER_RETRY_BACKOFF_MS", "500")),
             session_timeout_ms=int(os.getenv("SESSION_TIMEOUT_MS", "45000")),
+            max_tracked_vehicles=int(os.getenv("MAX_TRACKED_VEHICLES", "10000")),
+            state_ttl_seconds=int(os.getenv("STATE_TTL_SECONDS", "900")),
+            max_delta_window_ms=int(os.getenv("MAX_DELTA_WINDOW_MS", "5000")),
         )
 
 
@@ -123,6 +130,9 @@ DEDUCTIONS = {
 
 INITIAL_SCORE = 100
 
+# How long to spend draining a full producer queue before giving up, in seconds.
+BUFFER_DRAIN_TIMEOUT_S = 5.0
+
 
 @dataclass
 class VehicleState:
@@ -142,6 +152,16 @@ def _to_float(value: Any) -> Optional[float]:
         return None
 
 
+def _num_or_zero(value: Any) -> float:
+    """Coerce to float, treating missing/invalid as 0.0.
+
+    Uses an explicit ``is None`` check rather than ``or`` so that a legitimate
+    ``0`` is preserved and never confused with a missing field.
+    """
+    parsed = _to_float(value)
+    return 0.0 if parsed is None else parsed
+
+
 def classify_risk(safety_score: int) -> str:
     """Map a safety score to a risk level."""
     if safety_score < 50:
@@ -154,6 +174,8 @@ def classify_risk(safety_score: int) -> str:
 def score_event(
     event: Dict[str, Any],
     state: VehicleState,
+    max_delta_window_ms: int = 5000,
+    now: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Apply safety deductions to a single telemetry event.
@@ -161,9 +183,14 @@ def score_event(
     Returns the scored payload ready to be published to SCORED_TOPIC. Does not
     mutate ``state`` — the caller updates state after a successful publish so
     that redelivered messages are scored consistently.
+
+    Tick-to-tick deltas (harsh braking / rapid acceleration) are only derived
+    when the previous sample is recent enough (``max_delta_window_ms``). A large
+    gap — a vehicle that went silent, or an out-of-order redelivery — would
+    otherwise make a normal speed change look like a single-tick spike.
     """
-    speed = _to_float(event.get("speed")) or 0.0
-    rpm = _to_float(event.get("rpm")) or 0.0
+    speed = _num_or_zero(event.get("speed"))
+    rpm = _num_or_zero(event.get("rpm"))
     violations: List[str] = []
 
     # --- Overspeeding / extreme speeding -----------------------------------
@@ -172,10 +199,19 @@ def score_event(
     elif speed > OVERSPEEDING_THRESHOLD:
         violations.append("OVERSPEEDING")
 
+    # --- Delta window gate -------------------------------------------------
+    # Only trust last_speed if the previous sample is recent enough.
+    now = time.time() if now is None else now
+    previous_is_recent = (
+        state.last_speed is not None
+        and state.last_timestamp is not None
+        and (now - state.last_timestamp) <= (max_delta_window_ms / 1000.0)
+    )
+
     # --- Harsh braking -----------------------------------------------------
     explicit_decel = _to_float(event.get("deceleration"))
     speed_drop = None
-    if state.last_speed is not None:
+    if previous_is_recent:
         speed_drop = state.last_speed - speed
 
     harsh_braking = (
@@ -188,7 +224,7 @@ def score_event(
     # --- Rapid acceleration ------------------------------------------------
     explicit_accel = _to_float(event.get("acceleration"))
     speed_jump = None
-    if state.last_speed is not None:
+    if previous_is_recent:
         speed_jump = speed - state.last_speed
 
     rapid_accel = (
@@ -217,12 +253,21 @@ def score_event(
         "violations": violations,
         "lat": _to_float(event.get("lat")),
         "lon": _to_float(event.get("lon")),
-        "processed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "processed_at": _utc_now_iso(),
     }
 
 
+def _utc_now_iso() -> str:
+    """Current UTC time as an ISO-8601 string with a ``Z`` suffix."""
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 def build_alert(scored: Dict[str, Any]) -> Dict[str, Any]:
-    """Construct an alert payload from a scored event."""
+    """Construct an alert payload from a scored event.
+
+    ``alerted_at`` is stamped here, at alert-emission time, and is deliberately
+    distinct from the scored event's ``processed_at`` (when scoring ran).
+    """
     return {
         "vehicle_id": scored["vehicle_id"],
         "risk_level": scored["risk_level"],
@@ -230,7 +275,7 @@ def build_alert(scored: Dict[str, Any]) -> Dict[str, Any]:
         "violations": scored["violations"],
         "lat": scored["lat"],
         "lon": scored["lon"],
-        "alerted_at": scored["processed_at"],
+        "alerted_at": _utc_now_iso(),
     }
 
 
@@ -271,6 +316,7 @@ def publish_with_retry(
     """
     data = json.dumps(payload).encode("utf-8")
     last_err: Optional[Exception] = None
+    key_bytes = key.encode("utf-8") if key else None
 
     for attempt in range(retries + 1):
         delivered = threading.Event()
@@ -283,7 +329,7 @@ def publish_with_retry(
         try:
             producer.produce(
                 topic,
-                key=key.encode("utf-8") if key else None,
+                key=key_bytes,
                 value=data,
                 callback=_cb,
             )
@@ -295,9 +341,37 @@ def publish_with_retry(
             else:
                 last_err = TimeoutError("producer delivery callback timed out")
         except BufferError as exc:
-            # Local queue full — flush and retry.
+            # Local queue full. Do NOT re-produce immediately — the payload was
+            # not enqueued, but blindly retrying into a still-full queue would
+            # spin. Drain the queue with a bounded poll() loop instead, so the
+            # in-flight batch can complete and free space.
             last_err = exc
-            producer.poll(1)
+            drained = 0.0
+            while drained < BUFFER_DRAIN_TIMEOUT_S:
+                producer.poll(0.1)
+                drained += 0.1
+                try:
+                    # Probe whether the queue has room by attempting to enqueue
+                    # the real payload only once space frees up.
+                    producer.produce(
+                        topic,
+                        key=key_bytes,
+                        value=data,
+                        callback=_cb,
+                    )
+                    producer.poll(0)
+                    if delivered.wait(timeout=10):
+                        if result["err"] is None:
+                            return True
+                        last_err = result["err"]
+                    break
+                except BufferError:
+                    continue
+            else:
+                log.error(
+                    "Producer queue still full after %.1fs on topic %s",
+                    BUFFER_DRAIN_TIMEOUT_S, topic,
+                )
         except KafkaException as exc:
             last_err = exc
 
@@ -321,7 +395,10 @@ class SafetyScoringService:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self._shutdown = threading.Event()
-        self._state: Dict[str, VehicleState] = {}
+        # Bounded LRU cache of per-vehicle state. OrderedDict + move_to_end gives
+        # O(1) eviction of the least-recently-seen vehicle when the cap is hit,
+        # preventing unbounded growth on large fleets.
+        self._state: "OrderedDict[str, VehicleState]" = OrderedDict()
 
         self.consumer = Consumer(
             {
@@ -370,6 +447,38 @@ class SafetyScoringService:
         log.info("Shutdown complete.")
 
     # -- processing --------------------------------------------------------
+    def _get_state(self, vehicle_id: str) -> VehicleState:
+        """Fetch (or create) state for a vehicle, marking it most-recently-used."""
+        state = self._state.get(vehicle_id)
+        if state is None:
+            state = VehicleState()
+        self._state[vehicle_id] = state
+        self._state.move_to_end(vehicle_id)
+        return state
+
+    def _evict_state(self) -> None:
+        """Bound the state cache by TTL and by LRU cap."""
+        now = time.time()
+
+        # TTL sweep — drop vehicles idle for longer than state_ttl_seconds.
+        if self.cfg.state_ttl_seconds > 0:
+            expired = [
+                vid
+                for vid, st in self._state.items()
+                if st.last_timestamp is not None
+                and (now - st.last_timestamp) > self.cfg.state_ttl_seconds
+            ]
+            for vid in expired:
+                del self._state[vid]
+            if expired:
+                log.debug("Evicted %d idle vehicle(s) by TTL", len(expired))
+
+        # LRU cap — drop least-recently-seen vehicles beyond the cap.
+        cap = self.cfg.max_tracked_vehicles
+        while cap > 0 and len(self._state) > cap:
+            evicted_id, _ = self._state.popitem(last=False)
+            log.debug("Evicted vehicle %s by LRU cap", evicted_id)
+
     def _handle_message(self, msg) -> None:
         raw = msg.value()
         if raw is None:
@@ -383,13 +492,24 @@ class SafetyScoringService:
                 raise ValueError("event payload is not a JSON object")
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
             log.error("Malformed message at partition %s offset %s: %s", msg.partition(), msg.offset(), exc)
-            self._route_to_dlt(raw, exc)
-            self.consumer.commit(message=msg, asynchronous=False)
+            if self._route_to_dlt(raw, exc):
+                self.consumer.commit(message=msg, asynchronous=False)
+            else:
+                # DLT write failed — leave the offset uncommitted so Kafka
+                # redelivers rather than silently dropping the message.
+                log.error(
+                    "DLT unavailable; not committing offset %s (message will be redelivered)",
+                    msg.offset(),
+                )
             return
 
         vehicle_id = str(event.get("vehicle_id", "unknown"))
-        state = self._state.get(vehicle_id, VehicleState())
-        scored = score_event(event, state)
+        state = self._get_state(vehicle_id)
+        scored = score_event(
+            event,
+            state,
+            max_delta_window_ms=self.cfg.max_delta_window_ms,
+        )
         key = scored["vehicle_id"] if scored["vehicle_id"] is not None else vehicle_id
 
         try:
@@ -404,8 +524,13 @@ class SafetyScoringService:
                 )
         except RuntimeError as exc:
             log.error("Publishing failed for vehicle %s: %s — routing to DLT", key, exc)
-            self._route_to_dlt(raw, exc)
-            self.consumer.commit(message=msg, asynchronous=False)
+            if self._route_to_dlt(raw, exc):
+                self.consumer.commit(message=msg, asynchronous=False)
+            else:
+                log.error(
+                    "DLT unavailable; not committing offset %s (message will be redelivered)",
+                    msg.offset(),
+                )
             return
 
         # Update state and commit only after successful downstream publish.
@@ -413,13 +538,21 @@ class SafetyScoringService:
             last_speed=scored["speed"],
             last_timestamp=time.time(),
         )
+        self._state.move_to_end(vehicle_id)
+        self._evict_state()
         self.consumer.commit(message=msg, asynchronous=False)
 
-    def _route_to_dlt(self, raw: Optional[bytes], exc: Exception) -> None:
+    def _route_to_dlt(self, raw: Optional[bytes], exc: Exception) -> bool:
+        """Publish a failed message to the dead-letter topic.
+
+        Returns True if the message was safely handed to the DLT. Returns False
+        if even the DLT write failed — the caller must then leave the offset
+        uncommitted so the message is redelivered rather than lost.
+        """
         payload = {
             "error": str(exc),
             "error_type": type(exc).__name__,
-            "failed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "failed_at": _utc_now_iso(),
             "raw": raw.decode("utf-8", errors="replace") if raw is not None else None,
         }
         try:
@@ -427,8 +560,10 @@ class SafetyScoringService:
                 self.producer, self.cfg.dead_letter_topic, None, payload,
                 self.cfg.producer_retries, self.cfg.producer_retry_backoff_ms,
             )
+            return True
         except RuntimeError as dlt_exc:
             log.error("Failed to route message to DLT: %s", dlt_exc)
+            return False
 
 
 def main() -> None:

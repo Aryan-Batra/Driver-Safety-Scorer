@@ -6,6 +6,7 @@ service's message-handling paths without a broker.
 """
 
 import json
+import time
 from unittest import mock
 
 import pytest
@@ -105,7 +106,7 @@ class TestScoreEvent:
 
     def test_harsh_braking_from_speed_drop(self, base_event):
         base_event["speed"] = 50.0
-        state = VehicleState(last_speed=80.0)  # 30 km/h drop
+        state = VehicleState(last_speed=80.0, last_timestamp=time.time())  # 30 km/h drop
         scored = score_event(base_event, state)
         assert "HARSH_BRAKING" in scored["violations"]
         assert scored["safety_score"] == 88
@@ -118,7 +119,9 @@ class TestScoreEvent:
 
     def test_rapid_acceleration_from_speed_jump(self, base_event):
         base_event["speed"] = 90.0
-        state = VehicleState(last_speed=60.0)  # 30 km/h jump
+        # Delta logic only applies when the previous sample is recent, so the
+        # state must carry a fresh timestamp.
+        state = VehicleState(last_speed=60.0, last_timestamp=time.time())  # 30 km/h jump
         scored = score_event(base_event, state)
         assert "RAPID_ACCELERATION" in scored["violations"]
         # also overspeeding at 90
@@ -198,7 +201,10 @@ class TestBuildAlert:
         assert alert["vehicle_id"] == "v-123"
         assert alert["risk_level"] == scored["risk_level"]
         assert alert["violations"] == scored["violations"]
-        assert alert["alerted_at"] == scored["processed_at"]
+        # alerted_at is stamped at alert-emission time and is intentionally
+        # distinct from the scored event's processed_at.
+        assert alert["alerted_at"] != scored["processed_at"]
+        assert alert["alerted_at"].endswith("Z")
 
 
 # ---------------------------------------------------------------------------
@@ -313,3 +319,189 @@ class TestPublishWithRetry:
         with mock.patch("driver_safety_scorer.time.sleep"):
             with pytest.raises(RuntimeError):
                 app.publish_with_retry(producer, "t", "k", {"a": 1}, retries=1, backoff_ms=1)
+
+
+# ---------------------------------------------------------------------------
+# B2 - DLT write failure must NOT commit (otherwise the message is lost)
+# ---------------------------------------------------------------------------
+class TestDltFailureDoesNotCommit:
+    @pytest.fixture
+    def service(self, cfg):
+        with mock.patch("driver_safety_scorer.Consumer"), mock.patch("driver_safety_scorer.Producer"):
+            return app.SafetyScoringService(cfg)
+
+    def test_route_to_dlt_returns_true_on_success(self, service):
+        service.producer = mock.MagicMock()
+        with mock.patch("driver_safety_scorer.publish_with_retry", return_value=True):
+            assert service._route_to_dlt(b"raw", RuntimeError("x")) is True
+
+    def test_route_to_dlt_returns_false_when_dlt_write_fails(self, service):
+        service.producer = mock.MagicMock()
+
+        def _fail(*_a, **_k):
+            raise RuntimeError("dlt down")
+
+        with mock.patch("driver_safety_scorer.publish_with_retry", side_effect=_fail):
+            assert service._route_to_dlt(b"raw", RuntimeError("x")) is False
+
+    def test_malformed_and_dlt_ok_commits(self, service):
+        """Malformed payload, DLT write succeeds -> offset committed."""
+        service.producer = mock.MagicMock()
+        msg = mock.MagicMock()
+        msg.value.return_value = b"{not json"
+        msg.partition.return_value = 0
+        msg.offset.return_value = 1
+        with mock.patch("driver_safety_scorer.publish_with_retry", return_value=True):
+            service._handle_message(msg)
+        service.consumer.commit.assert_called_once()
+
+    def test_malformed_and_dlt_fails_does_not_commit(self, service):
+        """Malformed payload, DLT write fails -> offset NOT committed (redelivered)."""
+        service.producer = mock.MagicMock()
+        msg = mock.MagicMock()
+        msg.value.return_value = b"{not json"
+        msg.partition.return_value = 0
+        msg.offset.return_value = 1
+
+        def _fail(*_a, **_k):
+            raise RuntimeError("dlt down")
+
+        with mock.patch("driver_safety_scorer.publish_with_retry", side_effect=_fail):
+            service._handle_message(msg)
+        service.consumer.commit.assert_not_called()
+
+    def test_publish_failure_and_dlt_fails_does_not_commit(self, service):
+        """Scored publish fails AND DLT fails -> offset NOT committed."""
+        service.producer = mock.MagicMock()
+        msg = _make_msg({"vehicle_id": "v-1", "speed": 60, "rpm": 2000})
+
+        def _fail(*_a, **_k):
+            raise RuntimeError("boom")
+
+        with mock.patch("driver_safety_scorer.publish_with_retry", side_effect=_fail):
+            service._handle_message(msg)
+        service.consumer.commit.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# B3 - bounded state cache (LRU cap + TTL)
+# ---------------------------------------------------------------------------
+class TestStateEviction:
+    def _service(self, **overrides):
+        cfg = Config(
+            broker_url="localhost:9092",
+            input_topic="in",
+            scored_topic="scored",
+            alerts_topic="alerts",
+            dead_letter_topic="dlq",
+            consumer_group_id="g1",
+            **overrides,
+        )
+        with mock.patch("driver_safety_scorer.Consumer"), mock.patch("driver_safety_scorer.Producer"):
+            return app.SafetyScoringService(cfg)
+
+    def test_state_is_bounded_by_lru_cap(self):
+        svc = self._service(max_tracked_vehicles=3, state_ttl_seconds=0)
+        for i in range(10):
+            svc._state[f"v-{i}"] = app.VehicleState(last_speed=1.0, last_timestamp=time.time())
+            svc._state.move_to_end(f"v-{i}")
+            svc._evict_state()
+        assert len(svc._state) <= 3
+        assert "v-9" in svc._state
+        assert "v-0" not in svc._state
+
+    def test_state_ttl_evicts_idle_vehicles(self):
+        svc = self._service(max_tracked_vehicles=100, state_ttl_seconds=10)
+        svc._state["stale"] = app.VehicleState(last_speed=1.0, last_timestamp=time.time() - 999)
+        svc._state["fresh"] = app.VehicleState(last_speed=1.0, last_timestamp=time.time())
+        svc._evict_state()
+        assert "stale" not in svc._state
+        assert "fresh" in svc._state
+
+    def test_get_state_marks_most_recently_used(self):
+        svc = self._service()
+        svc._get_state("a")
+        svc._get_state("b")
+        svc._get_state("a")
+        assert list(svc._state.keys())[-1] == "a"
+
+
+# ---------------------------------------------------------------------------
+# B4 - tick-to-tick deltas only within the delta window
+# ---------------------------------------------------------------------------
+class TestDeltaWindow:
+    def test_large_time_gap_suppresses_braking_false_positive(self):
+        state = app.VehicleState(last_speed=120.0, last_timestamp=time.time() - 600)
+        scored = app.score_event(
+            {"vehicle_id": "v-1", "speed": 80.0, "rpm": 2000},
+            state,
+            max_delta_window_ms=5000,
+        )
+        assert "HARSH_BRAKING" not in scored["violations"]
+
+    def test_large_time_gap_suppresses_acceleration_false_positive(self):
+        state = app.VehicleState(last_speed=20.0, last_timestamp=time.time() - 600)
+        scored = app.score_event(
+            {"vehicle_id": "v-1", "speed": 60.0, "rpm": 2000},
+            state,
+            max_delta_window_ms=5000,
+        )
+        assert "RAPID_ACCELERATION" not in scored["violations"]
+
+    def test_recent_sample_still_detects_braking(self):
+        state = app.VehicleState(last_speed=120.0, last_timestamp=time.time())
+        scored = app.score_event(
+            {"vehicle_id": "v-1", "speed": 80.0, "rpm": 2000},
+            state,
+            max_delta_window_ms=5000,
+        )
+        assert "HARSH_BRAKING" in scored["violations"]
+
+    def test_explicit_deceleration_still_works_without_previous_sample(self):
+        scored = app.score_event(
+            {"vehicle_id": "v-1", "speed": 60.0, "rpm": 2000, "deceleration": -8.0},
+            app.VehicleState(),
+            max_delta_window_ms=5000,
+        )
+        assert "HARSH_BRAKING" in scored["violations"]
+
+
+# ---------------------------------------------------------------------------
+# B5 - zero is a real value, not "missing"
+# ---------------------------------------------------------------------------
+class TestZeroVsMissing:
+    def test_speed_zero_is_treated_as_zero(self):
+        scored = app.score_event({"vehicle_id": "v-1", "speed": 0, "rpm": 0}, app.VehicleState())
+        assert scored["speed"] == 0.0
+        assert scored["rpm"] == 0.0
+
+    def test_missing_speed_defaults_to_zero(self):
+        scored = app.score_event({"vehicle_id": "v-1"}, app.VehicleState())
+        assert scored["speed"] == 0.0
+        assert scored["rpm"] == 0.0
+
+    def test_num_or_zero_preserves_negative_and_zero(self):
+        assert app._num_or_zero(0) == 0.0
+        assert app._num_or_zero(-5) == -5.0
+        assert app._num_or_zero(None) == 0.0
+        assert app._num_or_zero("bad") == 0.0
+
+
+# ---------------------------------------------------------------------------
+# B6 - alerted_at is emission time, distinct from processed_at
+# ---------------------------------------------------------------------------
+class TestAlertTimestamp:
+    def test_alerted_at_is_set_and_distinct_field(self):
+        scored = {
+            "vehicle_id": "v-1",
+            "risk_level": "HIGH",
+            "safety_score": 10,
+            "violations": ["EXTREME_SPEEDING"],
+            "lat": 1.0,
+            "lon": 2.0,
+            "processed_at": "2020-01-01T00:00:00Z",
+        }
+        alert = app.build_alert(scored)
+        assert "alerted_at" in alert
+        assert alert["alerted_at"] != scored["processed_at"]
+        assert alert["alerted_at"].endswith("Z")

@@ -101,5 +101,26 @@
         "mandatory": false,
         "default_value": "INFO",
         "about_variable": "Logging level"
+    },
+    {
+        "env_name": "MAX_TRACKED_VEHICLES",
+        "variable_type": "Integer",
+        "mandatory": false,
+        "default_value": 10000,
+        "about_variable": "Max vehicle states cached"
+    },
+    {
+        "env_name": "STATE_TTL_SECONDS",
+        "variable_type": "Integer",
+        "mandatory": false,
+        "default_value": 900,
+        "about_variable": "Idle vehicle state TTL"
+    },
+    {
+        "env_name": "MAX_DELTA_WINDOW_MS",
+        "variable_type": "Integer",
+        "mandatory": false,
+        "default_value": 5000,
+        "about_variable": "Max gap for speed deltas"
     }
 ]
